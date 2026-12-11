@@ -585,8 +585,7 @@ def rmse_calc(a, b):
 
 def standard_metrics(registered, target):
     """
-    RMSE / NMI / SSIM + weighted score, on float[0,1] images of equal shape.
-    (from 2018_Pourzal_sift_try.ipynb)
+    RMSE / NMI / SSIM on float[0,1] images of equal shape.
     """
     r = _to_float01(registered)
     t = _to_float01(target)
@@ -606,8 +605,7 @@ def standard_metrics(registered, target):
         )
     except Exception:
         ssim = float("nan")
-    weight = mi * ssim / (rmse + 1e-6) if np.isfinite(mi) and np.isfinite(ssim) else float("nan")
-    return {"rmse": rmse, "nmi": mi, "ssim": ssim, "weighted": weight}
+    return {"rmse": rmse, "nmi": mi, "ssim": ssim}
 
 
 def extended_image_metrics(registered, target):
@@ -645,69 +643,115 @@ def _load_oriented_stack(src):
     return np.ascontiguousarray(stack), names
 
 
+CONVENTIONAL_METRIC_KEYS = ("ncc", "rmse", "mse", "mi", "ssim", "gncc")
+
+
+def _conventional_metrics_pair(registered, target):
+    m = _image_metrics(target, registered)
+    mse = float(m["mse"])
+    return {
+        "ncc": float(m["ncc"]),
+        "rmse": float(np.sqrt(mse)),
+        "mse": mse,
+        "mi": float(m["mi"]),
+        "ssim": float(m["ssim"]),
+        "gncc": float(m["gncc"]),
+    }
+
+
+def _prepare_common_warped_stacks(ref_src, tgt_src, M_ref2tgt):
+    ref_stack, ref_names = _load_oriented_stack(ref_src)
+    tgt_stack, tgt_names = _load_oriented_stack(tgt_src)
+    common = [c for c in tgt_names if c in ref_names and is_element_or_scatter(c)]
+    if not common:
+        return None, None, []
+    idx_ref = [ref_names.index(c) for c in common]
+    idx_tgt = [tgt_names.index(c) for c in common]
+    ref_common = ref_stack[idx_ref]
+    tgt_common = tgt_stack[idx_tgt]
+
+    h_t, w_t = tgt_common.shape[1:]
+    reg_proc = np.zeros((len(common), h_t, w_t), dtype=np.float32)
+    for k in range(len(common)):
+        warped = cv2.warpAffine(ref_common[k], M_ref2tgt, (w_t, h_t), flags=cv2.INTER_LINEAR)
+        reg_proc[k] = _preprocess_f32(warped)
+    tgt_proc = np.stack([_preprocess_f32(tgt_common[k]) for k in range(len(common))], axis=0)
+    return reg_proc, tgt_proc, common
+
+
+def _compute_pca_from_prepared(reg_proc, tgt_proc, common):
+    if len(common) < 2:
+        return {"pca_note": "fewer than 2 common element/scatter channels; PCA metric skipped"}
+    _, model_tgt = _pca_from_stack(tgt_proc, n_components=len(common), center=True, scale=False)
+    _, model_reg = _pca_from_stack(reg_proc, n_components=len(common), center=True, scale=False)
+    p_tgt = np.asarray(model_tgt["components"][0], float)
+    p_reg = np.asarray(model_reg["components"][0], float)
+
+    if np.dot(p_tgt, p_reg) < 0:
+        p_reg = -p_reg
+    a = p_tgt / (np.linalg.norm(p_tgt) + 1e-12)
+    b = p_reg / (np.linalg.norm(p_reg) + 1e-12)
+    cos_sim = float(np.dot(a, b))
+    corr = float(np.corrcoef(a, b)[0, 1])
+    return {
+        "pca_cosine": cos_sim,
+        "pca_pearson": corr,
+        "pca_n_channels": len(common),
+        "pca_channels": list(common),
+    }
+
+
+def _compute_conventional_from_prepared(reg_proc, tgt_proc, common):
+    if len(common) < 1:
+        return {"conv_mc_note": "no common element/scatter channels; multi-channel conventional metric skipped"}
+    arrays = {k: [] for k in CONVENTIONAL_METRIC_KEYS}
+    for i in range(len(common)):
+        m = _conventional_metrics_pair(reg_proc[i], tgt_proc[i])
+        for k in CONVENTIONAL_METRIC_KEYS:
+            arrays[k].append(m[k])
+    return {
+        "conv_mc": {
+            "n_channels": len(common),
+            "channels": list(common),
+            "ncc": arrays["ncc"],
+            "rmse": arrays["rmse"],
+            "mse": arrays["mse"],
+            "mi": arrays["mi"],
+            "ssim": arrays["ssim"],
+            "gncc": arrays["gncc"],
+            "mean": {k: float(np.nanmean(arrays[k])) for k in CONVENTIONAL_METRIC_KEYS},
+            "std": {k: float(np.nanstd(arrays[k])) for k in CONVENTIONAL_METRIC_KEYS},
+        }
+    }
+
+
 def pca_based_metrics_multichannel(ref_src, tgt_src, M_ref2tgt):
     """
-    Genuine PCA-based channel assessment from
-    2018_Pourzal_sift_try_with_PCA_sep_no_scale_affine_add_pc1.ipynb.
-
-    Only the elemental channels plus the two scattering channels (s_i = Compton,
-    s_e = elastic/Rayleigh) are used; all other channels (s_a, TFY, Bkgnd, etc.)
-    are excluded.
-
-    Over those COMMON channels of the two H5 datasets:
-      1) warp the whole reference stack into the target frame with the found
-         transform (ref -> tgt),
-      2) PCA the registered reference stack  -> PC1 loading vector p_reg,
-         PCA the target stack               -> PC1 loading vector p_tgt,
-      3) compare p_tgt vs p_reg with cosine similarity and Pearson correlation
-         (cos_corr_pc1 in the notebook).
-
-    Returns {} if either source is not an H5 dataset or there are < 2 common channels.
+    Genuine PCA-based channel assessment over common element and scattering channels.
     """
     if ref_src.kind != "h5" or tgt_src.kind != "h5":
         return {}
     try:
-        ref_stack, ref_names = _load_oriented_stack(ref_src)
-        tgt_stack, tgt_names = _load_oriented_stack(tgt_src)
-
-        # common channels, restricted to elements + the two scattering channels
-        common = [c for c in tgt_names if c in ref_names and is_element_or_scatter(c)]
-        if len(common) < 2:
-            return {"pca_note": "fewer than 2 common element/scatter channels; PCA metric skipped"}
-
-        idx_ref = [ref_names.index(c) for c in common]
-        idx_tgt = [tgt_names.index(c) for c in common]
-        ref_common = ref_stack[idx_ref]
-        tgt_common = tgt_stack[idx_tgt]
-
-        # warp each ref channel into the tgt frame using M_ref2tgt (ref -> tgt)
-        h_t, w_t = tgt_common.shape[1:]
-        reg_common = np.zeros((len(common), h_t, w_t), dtype=np.float32)
-        for k in range(len(common)):
-            warped = cv2.warpAffine(ref_common[k], M_ref2tgt, (w_t, h_t), flags=cv2.INTER_LINEAR)
-            reg_common[k] = _preprocess_f32(warped)
-        tgt_proc = np.stack([_preprocess_f32(tgt_common[k]) for k in range(len(common))], axis=0)
-
-        _, model_tgt = _pca_from_stack(tgt_proc, n_components=len(common), center=True, scale=False)
-        _, model_reg = _pca_from_stack(reg_common, n_components=len(common), center=True, scale=False)
-        p_tgt = np.asarray(model_tgt["components"][0], float)
-        p_reg = np.asarray(model_reg["components"][0], float)
-
-        # cos_corr_pc1: sign-align, L2-normalise, cosine + Pearson
-        if np.dot(p_tgt, p_reg) < 0:
-            p_reg = -p_reg
-        a = p_tgt / (np.linalg.norm(p_tgt) + 1e-12)
-        b = p_reg / (np.linalg.norm(p_reg) + 1e-12)
-        cos_sim = float(np.dot(a, b))
-        corr = float(np.corrcoef(a, b)[0, 1])
-        return {
-            "pca_cosine": cos_sim,
-            "pca_pearson": corr,
-            "pca_n_channels": len(common),
-            "pca_channels": list(common),
-        }
+        reg_proc, tgt_proc, common = _prepare_common_warped_stacks(ref_src, tgt_src, M_ref2tgt)
+        return _compute_pca_from_prepared(reg_proc, tgt_proc, common)
     except Exception as e:
         return {"pca_error": str(e)}
+
+
+def crosscheck_metrics_multichannel(ref_src, tgt_src, M_ref2tgt):
+    """
+    Multi-channel PC1 and conventional 2D cross-check over common element and scattering channels.
+    """
+    if ref_src.kind != "h5" or tgt_src.kind != "h5":
+        return {}
+    out = {}
+    try:
+        reg_proc, tgt_proc, common = _prepare_common_warped_stacks(ref_src, tgt_src, M_ref2tgt)
+        out.update(_compute_pca_from_prepared(reg_proc, tgt_proc, common))
+        out.update(_compute_conventional_from_prepared(reg_proc, tgt_proc, common))
+    except Exception as e:
+        out["pca_error"] = str(e)
+    return out
 
 
 # =======================================================================
@@ -838,7 +882,7 @@ class RegResult:
 
 
 def register_sift(img_ref_u8, img_tgt_u8, ref_raw, tgt_raw,
-                  lowe_ratio=0.9, ransac_conf=0.9, ransac_thresh=5.0,
+                  lowe_ratio=0.75, ransac_conf=0.95, ransac_thresh=5.0,
                   max_iters=5000):
     """
     SIFT + ratio test + RANSAC partial-affine.
@@ -1025,8 +1069,8 @@ def run_registration(
     if method.lower() == "sift":
         res = register_sift(
             ref_u8, tgt_u8, ref_raw, tgt_raw,
-            lowe_ratio=sift_params.get("lowe_ratio", 0.9),
-            ransac_conf=sift_params.get("ransac_conf", 0.9),
+            lowe_ratio=sift_params.get("lowe_ratio", 0.75),
+            ransac_conf=sift_params.get("ransac_conf", 0.95),
             ransac_thresh=sift_params.get("ransac_thresh", 5.0),
             max_iters=sift_params.get("max_iters", 5000),
         )
@@ -1045,9 +1089,8 @@ def run_registration(
     else:
         raise ValueError(f"unknown method: {method!r}")
 
-    # genuine multi-channel PCA-based metric (both sources must be H5)
     if res.M is not None:
-        res.metrics.update(pca_based_metrics_multichannel(ref_src, tgt_src, res.M))
+        res.metrics.update(crosscheck_metrics_multichannel(ref_src, tgt_src, res.M))
 
     # coarse/fine relation inferred from the tgt->ref scale
     # scale < 1 : target shrunk to match reference  -> target is finer

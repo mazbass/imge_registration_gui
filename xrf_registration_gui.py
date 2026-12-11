@@ -636,8 +636,8 @@ class App(ttk.Frame):
         # SIFT params
         self.sift_frame = ttk.LabelFrame(mf, text="SIFT params")
         self.sift_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=3)
-        self.var_lowe = tk.StringVar(value="0.9")
-        self.var_conf = tk.StringVar(value="0.9")
+        self.var_lowe = tk.StringVar(value="0.75")
+        self.var_conf = tk.StringVar(value="0.95")
         self.var_rthresh = tk.StringVar(value="5.0")
         ttk.Label(self.sift_frame, text="Lowe's ratio:").grid(row=0, column=0, sticky="e")
         ttk.Entry(self.sift_frame, textvariable=self.var_lowe, width=7).grid(row=0, column=1, sticky="w", padx=3)
@@ -703,9 +703,14 @@ class App(ttk.Frame):
         self.res_canvas.get_tk_widget().pack(fill="both", expand=True)
         NavigationToolbar2Tk(self.res_canvas, rf)
 
-        self.txt_metrics = tk.Text(rf, height=13, width=40, state="disabled",
+        mf_txt = ttk.Frame(rf)
+        mf_txt.pack(fill="both", expand=False, padx=2, pady=2)
+        self.txt_metrics = tk.Text(mf_txt, height=15, width=40, state="disabled",
                                    font=("Consolas", 9))
-        self.txt_metrics.pack(fill="x", padx=2, pady=2)
+        self.txt_metrics.pack(side="left", fill="both", expand=True)
+        ms_sb = ttk.Scrollbar(mf_txt, command=self.txt_metrics.yview)
+        ms_sb.pack(side="right", fill="y")
+        self.txt_metrics.configure(yscrollcommand=ms_sb.set)
 
     def _build_console(self):
         cf = ttk.LabelFrame(self, text="Messages / Errors")
@@ -831,10 +836,23 @@ class App(ttk.Frame):
         if res.corner_ll is not None:
             lines.append(f"Lower-left (x,y): ({res.corner_ll[0]:.1f}, {res.corner_ll[1]:.1f})")
         lines.append("")
-        lines.append("-- Standard metrics --")
-        for k in ("ncc", "rmse", "mi", "ssim", "gncc"):
+        lines.append("-- Standard metrics (1 vs 1) --")
+        for k in ("ncc", "rmse", "mse", "mi", "ssim", "gncc"):
             if k in res.metrics:
                 lines.append(f"  {k:<5}: {res.metrics[k]:.5f}")
+        conv_mc = res.metrics.get("conv_mc")
+        if conv_mc:
+            lines.append(f"-- Conventional cross-check ({conv_mc['n_channels']} ch) --")
+            lines.append("  channels: " + ", ".join(conv_mc["channels"]))
+            for k in ("ncc", "rmse", "mse", "mi", "ssim", "gncc"):
+                mu = conv_mc["mean"][k]
+                sd = conv_mc["std"][k]
+                arr = ", ".join(f"{v:.4f}" for v in conv_mc[k])
+                lines.append(f"  {k:<5}: {mu:.5f} +/- {sd:.5f}")
+                lines.append(f"         [{arr}]")
+        elif res.metrics.get("conv_mc_note"):
+            lines.append("-- Conventional cross-check --")
+            lines.append(f"  {res.metrics['conv_mc_note']}")
         lines.append("-- PCA-based metrics --")
         for k in ("pca_cosine", "pca_pearson"):
             if k in res.metrics and isinstance(res.metrics[k], float):
